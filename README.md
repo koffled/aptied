@@ -25,16 +25,15 @@ Note 1: About performance, it has a 44 MB\~ish memory footprint, `0.1%` idle CPU
 
 Note 2: If Apple Music was already playing before aptied launched, just pause and resume playback at least once, so macOS broadcasts a playback state notification to sync the track.
 
---
 ### Current Project Structure
 
 | Source | Description |
+|--|--|
 | src/main.rs | AppKit status item, popover layout, timer state machine, and preferences |
 | src/music.rs | Apple Music distributed notification observer and track metadata queries |
 | src/discord_ipc.rs | Local Discord IPC Unix socket client and Rich Presence payload framing |
 | src/artwork.rs | Asynchronous album and artist artwork resolution and disk cache |
 | src/preview_ui.rs | Custom CoreGraphics/AppKit Discord Activity Card view |
-| build_app.sh | Release build and .app bundle packaging script |
 
 ### Building
 #### Requirements
@@ -52,5 +51,5 @@ Just a simple command for building
 open dist/aptied.app
 ```
 
-**Important: Move from `dist/aptied.app` to `/Applications` before enabling Launch in login.**
+  - **Important**: Move from `dist/aptied.app` to `/Applications` before enabling Launch in login.**
 --
