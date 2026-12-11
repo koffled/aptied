@@ -25,6 +25,9 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$RESOURCES_DIR"
 
 cp "target/$TARGET/release/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "Info.plist" "$PLIST_PATH"
+APP_VERSION="$(sed -n 's/^[[:space:]]*version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$PLIST_PATH"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$PLIST_PATH"
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 if [ -d "gfx/aptie.icon" ] && xcrun --find actool >/dev/null 2>&1; then
