@@ -51,5 +51,4 @@ Just a simple command for building
 open dist/aptied.app
 ```
 
-  - **Important**: Move from `dist/aptied.app` to `/Applications` before enabling Launch in login.**
---
+  - **Important**: Move from `dist/aptied.app` to `/Applications` before enabling Launch in login.
