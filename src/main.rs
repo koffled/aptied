@@ -221,7 +221,7 @@ impl AppController {
                 self.refresh_preview();
             }
             Some(ref t) => {
-                if let Some(cached) = self.artwork_cache.get(&t.artist, &t.album) {
+                if let Some(cached) = self.artwork_cache.get(&t.artist, &t.album, &t.title) {
                     let needs_bytes = cached.album_url.is_some() && cached.album_bytes.is_none();
                     self.apply_resolved_artwork(cached);
                     self.pending_artwork = needs_bytes;
