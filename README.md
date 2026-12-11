@@ -5,6 +5,7 @@ Written in Rust, it syncs Apple Music playback to Discord Rich Presence.
 [Licensed](LICENSE) under MIT.
 
 >  Parts of this codebase including Rust implementation were written with AI. Project direction as well as architecture decisions, testing, and verification were fully handled by me, koffled.
+
 ### Features
 *it includes* →
 
@@ -13,7 +14,7 @@ Written in Rust, it syncs Apple Music playback to Discord Rich Presence.
 -  It speaks directly to Discord's local Unix domain socket and caches resolved album and arist artwork locally.
 - A Launch at Login toggle.
 
-Note 1: About performance, it has a 44 MB\~ish memory footprint, `0.1%` idle CPU, and `0` background timer wakeups/sec when the popover is dismissed.
+Note 1: About performance, it has a 44 MB\~ish memory footprint, `0.1%`(closed preview)-`0.5`(open preview) idle CPU, and `0` background timer wakeups/sec when the popover is dismissed.
 
 ### Usage
 
@@ -21,7 +22,6 @@ Note 1: About performance, it has a 44 MB\~ish memory footprint, `0.1%` idle CPU
 - Toggle checkmark "Show preview" to expand or collapse the live Discord Activity Card preview.
 - Toggle checkmark "Launch in login" to register or remove ~/Library/LaunchAgents/com.aptied.app.plist.
   - Move to /Applications before enabling Launch in login.
-- Press Quit (or ⌘Q while the popover is focused) to exit.
 
 Note 2: If Apple Music was already playing before aptied launched, just pause and resume playback at least once, so macOS broadcasts a playback state notification to sync the track.
 
