@@ -8,7 +8,10 @@ use objc2_app_kit::{
     NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightRegular,
     NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSView,
 };
-use objc2_foundation::{NSAttributedString, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, NSAttributedString, NSBundle, NSData, NSDictionary, NSPoint, NSRect, NSSize,
+    NSString,
+};
 
 use crate::music::TrackInfo;
 
@@ -23,6 +26,7 @@ pub struct PreviewState {
 
 pub struct CardViewIvars {
     pub state: RefCell<PreviewState>,
+    pub app_version: String,
 }
 
 define_class!(
@@ -41,6 +45,7 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
             let state = self.ivars().state.borrow();
+            let app_version = &self.ivars().app_version;
             let ctx = NSGraphicsContext::currentContext();
 
             // Inset card inside the popover so the native popover border + top triangle frame it
@@ -66,24 +71,7 @@ define_class!(
             card_path.setLineWidth(1.0);
             card_path.stroke();
 
-            let subtle = NSColor::colorWithSRGBRed_green_blue_alpha(0.580, 0.608, 0.643, 1.0);
-            let note_font = unsafe { NSFont::systemFontOfSize_weight(10.5, NSFontWeightRegular) };
-            let disclaimer =
-                "Note: If Music was already playing on launch, pause/resume once to sync.";
-
-            if !state.show_preview {
-                draw_text(
-                    disclaimer,
-                    cx + 16.0,
-                    cy + 11.0,
-                    cw - 32.0,
-                    &note_font,
-                    &subtle,
-                );
-                return;
-            }
-
-            // Discord IPC status dot (#23A55A online / #F23F43 disconnected)
+            // Discord IPC status dot (#23A55A online / #F23F43 disconnected) — always visible
             let status_color = if state.discord_connected {
                 NSColor::colorWithSRGBRed_green_blue_alpha(0.137, 0.647, 0.353, 1.0)
             } else {
@@ -96,7 +84,7 @@ define_class!(
             );
             NSBezierPath::bezierPathWithOvalInRect(dot_rect).fill();
 
-            // Header: "Listening to Apple Music" (#F2F3F5)
+            // Header: "Listening to Apple Music" (#F2F3F5) — always visible
             let header_font = unsafe { NSFont::systemFontOfSize_weight(13.0, NSFontWeightSemibold) };
             let header_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.949, 0.953, 0.961, 1.0);
             draw_text(
@@ -108,12 +96,31 @@ define_class!(
                 &header_color,
             );
 
-            // Secondary Discord text (#B5BAC1) & subtle footnote (#949BA4)
-            let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.710, 0.729, 0.757, 1.0);
             let subtle = NSColor::colorWithSRGBRed_green_blue_alpha(0.580, 0.608, 0.643, 1.0);
             let note_font = unsafe { NSFont::systemFontOfSize_weight(10.5, NSFontWeightRegular) };
+            let version_font =
+                unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightRegular) };
             let disclaimer =
                 "Note: If Music was already playing on launch, pause/resume once to sync.";
+
+            // Version label aligned to the left of the Quit button (x = 368.0) in both modes
+            let ctrl_y = bounds.size.height - 38.0;
+            draw_text_right_aligned(app_version, 368.0, ctrl_y + 2.75, &version_font, &subtle);
+
+            if !state.show_preview {
+                draw_text(
+                    disclaimer,
+                    cx + 16.0,
+                    cy + 37.0,
+                    cw - 32.0,
+                    &note_font,
+                    &subtle,
+                );
+                return;
+            }
+
+            // Secondary Discord text (#B5BAC1)
+            let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.710, 0.729, 0.757, 1.0);
 
             let Some(track) = &state.track else {
                 let idle_font =
@@ -253,6 +260,7 @@ impl DiscordPreviewView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(CardViewIvars {
             state: RefCell::new(PreviewState::default()),
+            app_version: resolve_app_version(),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -261,6 +269,17 @@ impl DiscordPreviewView {
         *self.ivars().state.borrow_mut() = new_state;
         self.setNeedsDisplay(true);
     }
+}
+
+fn resolve_app_version() -> String {
+    let bundle_ver = NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString"))
+        .and_then(|obj| obj.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with("$("));
+
+    let ver = bundle_ver.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    format!("v{ver}")
 }
 
 pub fn nsimage_from_bytes(bytes: &[u8]) -> Option<Retained<NSImage>> {
@@ -275,19 +294,33 @@ fn format_mm_ss(secs: f64) -> String {
     format!("{m:02}:{s:02}")
 }
 
-fn draw_text(text: &str, x: f64, y: f64, width: f64, font: &NSFont, color: &NSColor) {
+fn build_attributed_string(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {
     let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
     let vals: [&AnyObject; 2] = [font, color];
     let attrs = NSDictionary::from_slices(&keys, &vals);
     let ns_str = NSString::from_str(text);
-    let attr_str = unsafe {
+    unsafe {
         NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
             &ns_str,
             Some(&attrs),
         )
-    };
+    }
+}
+
+fn draw_text(text: &str, x: f64, y: f64, width: f64, font: &NSFont, color: &NSColor) {
+    let attr_str = build_attributed_string(text, font, color);
     let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, 22.0));
+    unsafe {
+        let _: () = msg_send![&*attr_str, drawInRect: rect];
+    }
+}
+
+fn draw_text_right_aligned(text: &str, right_x: f64, y: f64, font: &NSFont, color: &NSColor) {
+    let attr_str = build_attributed_string(text, font, color);
+    let text_size: NSSize = unsafe { msg_send![&*attr_str, size] };
+    let width = text_size.width.ceil() + 2.0;
+    let rect = NSRect::new(NSPoint::new(right_x - width, y), NSSize::new(width, 22.0));
     unsafe {
         let _: () = msg_send![&*attr_str, drawInRect: rect];
     }

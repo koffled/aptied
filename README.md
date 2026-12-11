@@ -14,7 +14,7 @@ Written in Rust, it syncs Apple Music playback to Discord Rich Presence.
 -  It speaks directly to Discord's local Unix domain socket and caches resolved album and arist artwork locally.
 - A Launch at Login toggle.
 
-Note 1: About performance, it has a 44 MB\~ish memory footprint, `0.1%`(closed preview)-`0.5`(open preview) idle CPU, and `0` background timer wakeups/sec when the popover is dismissed.
+Note 1: About performance, it has a 44 MB\~ish memory footprint, `0.1%`(closed preview)~`0.5%`(open preview) idle CPU, and `0` background timer wakeups/sec when the popover is dismissed.
 
 ### Usage
 

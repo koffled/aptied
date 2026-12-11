@@ -34,7 +34,7 @@ use preview_ui::{nsimage_from_bytes, DiscordPreviewView, PreviewState};
 
 const LAUNCH_AGENT_LABEL: &str = "com.aptied.app";
 const POPOVER_W: f64 = 436.0;
-const POPOVER_H_COMPACT: f64 = 76.0;
+const POPOVER_H_COMPACT: f64 = 108.0;
 const POPOVER_H_FULL: f64 = 204.0;
 
 fn load_show_preview_pref() -> bool {
@@ -112,7 +112,7 @@ fn set_launch_at_login(enabled: bool) {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TimerMode {
     Off,
-    Fast, // 1.0s: preview visible in open popover or artwork resolution in flight
+    Fast, // 1.0s: popover open or artwork resolution in flight
     Slow, // 5.0s: popover hidden, track playing, waiting for Discord IPC
 }
 
@@ -141,7 +141,7 @@ pub(crate) struct AppController {
 
 impl AppController {
     fn desired_timer_mode(&self) -> TimerMode {
-        if (self.popover.isShown() && self.show_preview) || self.pending_artwork {
+        if self.popover.isShown() || self.pending_artwork {
             TimerMode::Fast
         } else if !self.discord.is_connected()
             && self.current_track.as_ref().is_some_and(|t| t.is_playing)
@@ -190,11 +190,12 @@ impl AppController {
     }
 
     fn apply_popover_layout(&self) {
-        let (pop_h, ctrl_y) = if self.show_preview {
-            (POPOVER_H_FULL, 166.0)
+        let pop_h = if self.show_preview {
+            POPOVER_H_FULL
         } else {
-            (POPOVER_H_COMPACT, 38.0)
+            POPOVER_H_COMPACT
         };
+        let ctrl_y = pop_h - 38.0;
 
         let size = NSSize::new(POPOVER_W, pop_h);
         self.preview_view.setFrameSize(size);
@@ -404,6 +405,9 @@ define_class!(
             if let Some(track) = query_current_track() {
                 ctrl.sync_track(Some(track));
             } else {
+                if !ctrl.discord.is_connected() {
+                    ctrl.discord.ensure_connected();
+                }
                 ctrl.refresh_preview();
             }
 
@@ -432,6 +436,8 @@ define_class!(
                         ctrl.push_discord_activity(&t);
                         ctrl.refresh_preview();
                     }
+                } else if ctrl.popover.isShown() && ctrl.discord.ensure_connected() {
+                    ctrl.refresh_preview();
                 }
             }
 
@@ -520,11 +526,12 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let initial_show_preview = load_show_preview_pref();
-    let (initial_pop_h, initial_ctrl_y) = if initial_show_preview {
-        (POPOVER_H_FULL, 166.0)
+    let initial_pop_h = if initial_show_preview {
+        POPOVER_H_FULL
     } else {
-        (POPOVER_H_COMPACT, 38.0)
+        POPOVER_H_COMPACT
     };
+    let initial_ctrl_y = initial_pop_h - 38.0;
 
     let view_frame = NSRect::new(
         NSPoint::new(0.0, 0.0),
