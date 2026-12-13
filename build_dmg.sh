@@ -8,7 +8,7 @@ APP_NAME="aptied"
 VOL_NAME="aptied (Unsigned)"
 DIST_DIR="dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
-DMG_PATH="$DIST_DIR/$APP_NAME.dmg"
+DMG_PATH="$DIST_DIR/"$APP_NAME"_unsigned.dmg"
 
 if [ ! -d "$APP_BUNDLE" ]; then
     ./build_app.sh "$@"
