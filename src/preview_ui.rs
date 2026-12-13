@@ -1,33 +1,84 @@
-use std::cell::RefCell;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSView,
-    NSWindingRule,
+    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSImage, NSLayoutConstraint, NSLineBreakMode, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSView, NSWindingRule,
 };
 use objc2_foundation::{
-    ns_string, NSAttributedString, NSBundle, NSData, NSDictionary, NSPoint, NSRect, NSSize,
-    NSString,
+    ns_string, NSArray, NSAttributedString, NSBundle, NSData, NSDictionary, NSPoint, NSRect,
+    NSSize, NSString,
 };
 
 use crate::music::TrackInfo;
 
+pub const PREVIEW_H_ACTIVE: f64 = 116.0;
+pub const PREVIEW_H_EMPTY: f64 = 84.0;
+
 #[derive(Clone, Default)]
 pub struct PreviewState {
-    pub show_preview: bool,
     pub track: Option<TrackInfo>,
     pub album_image: Option<Retained<NSImage>>,
     pub artist_image: Option<Retained<NSImage>>,
-    pub discord_connected: bool,
+}
+
+pub struct StatusDotIvars {
+    pub connected: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = StatusDotIvars]
+    pub struct StatusDotView;
+
+    impl StatusDotView {
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let color = if self.ivars().connected.get() {
+                NSColor::systemGreenColor()
+            } else {
+                NSColor::systemOrangeColor()
+            };
+            color.setFill();
+            NSBezierPath::bezierPathWithOvalInRect(self.bounds()).fill();
+        }
+    }
+);
+
+impl StatusDotView {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc().set_ivars(StatusDotIvars {
+            connected: Cell::new(false),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
+            &*view.widthAnchor().constraintEqualToConstant(8.0),
+            &*view.heightAnchor().constraintEqualToConstant(8.0),
+        ]));
+        view
+    }
+
+    pub fn set_connected(&self, connected: bool) {
+        if self.ivars().connected.get() != connected {
+            self.ivars().connected.set(connected);
+            self.setNeedsDisplay(true);
+        }
+    }
 }
 
 pub struct CardViewIvars {
     pub state: RefCell<PreviewState>,
-    pub app_version: String,
 }
 
 define_class!(
@@ -51,96 +102,64 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
             let state = self.ivars().state.borrow();
-            let app_version = &self.ivars().app_version;
             let ctx = NSGraphicsContext::currentContext();
 
-            // Content layout bounds matching the native popover margins (no opaque inner card)
-            let pad = 8.0;
-            let cx = pad;
-            let cy = pad;
-            let cw = bounds.size.width - pad * 2.0;
+            // Adaptive sub-card container (10 pt radius, system surface + separator hairline)
+            let card_rect = inset_rect(bounds, 0.5, 0.5);
+            let card_path =
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(card_rect, 10.0, 10.0);
 
-            // Discord IPC status dot (#23A55A online / #F23F43 disconnected) — always visible
-            let status_color = if state.discord_connected {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.137, 0.647, 0.353, 1.0)
-            } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.949, 0.247, 0.263, 1.0)
-            };
-            status_color.setFill();
-            let dot_rect = NSRect::new(
-                NSPoint::new(cx + cw - 24.0, cy + 18.0),
-                NSSize::new(8.0, 8.0),
-            );
-            NSBezierPath::bezierPathWithOvalInRect(dot_rect).fill();
+            NSColor::controlBackgroundColor()
+                .colorWithAlphaComponent(0.50)
+                .setFill();
+            card_path.fill();
 
-            // Header: "Listening to Apple Music" (#F2F3F5) — always visible
-            let header_font = unsafe { NSFont::systemFontOfSize_weight(13.0, NSFontWeightSemibold) };
-            let header_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.949, 0.953, 0.961, 1.0);
-            draw_text(
-                "Listening to Apple Music",
-                cx + 16.0,
-                cy + 13.0,
-                cw - 48.0,
-                &header_font,
-                &header_color,
-            );
+            NSColor::separatorColor().setStroke();
+            card_path.setLineWidth(1.0);
+            card_path.stroke();
 
-            let subtle = NSColor::colorWithSRGBRed_green_blue_alpha(0.580, 0.608, 0.643, 1.0);
-            let note_font = unsafe { NSFont::systemFontOfSize_weight(10.5, NSFontWeightRegular) };
-            let version_font =
-                unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightRegular) };
-            let disclaimer =
-                "Note: If Music was already playing on launch, pause/resume once to sync.";
-
-            // Version label aligned to the left of the Quit button (x = 368.0) in both modes
-            let ctrl_y = bounds.size.height - 38.0;
-            draw_text_right_aligned(app_version, 368.0, ctrl_y + 2.75, &version_font, &subtle);
-
-            if !state.show_preview {
-                draw_text(
-                    disclaimer,
-                    cx + 16.0,
-                    cy + 37.0,
-                    cw - 32.0,
-                    &note_font,
-                    &subtle,
-                );
-                return;
-            }
-
-            // Secondary Discord text (#B5BAC1)
-            let muted = NSColor::colorWithSRGBRed_green_blue_alpha(0.710, 0.729, 0.757, 1.0);
+            let pad = 12.0;
+            let cw = bounds.size.width;
 
             let Some(track) = &state.track else {
-                let idle_font =
-                    unsafe { NSFont::systemFontOfSize_weight(14.0, NSFontWeightRegular) };
-                draw_text(
-                    "Nothing playing in Apple Music",
-                    cx + 16.0,
-                    cy + 68.0,
-                    cw - 32.0,
-                    &idle_font,
-                    &muted,
+                let empty_title_font =
+                    unsafe { NSFont::systemFontOfSize_weight(13.0, NSFontWeightSemibold) };
+                let empty_body_font =
+                    unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightRegular) };
+
+                draw_single_line(
+                    "Nothing Playing",
+                    pad,
+                    13.0,
+                    cw - pad * 2.0,
+                    &empty_title_font,
+                    &NSColor::labelColor(),
                 );
-                draw_text(
-                    disclaimer,
-                    cx + 16.0,
-                    cy + 139.0,
-                    cw - 32.0,
-                    &note_font,
-                    &subtle,
+                draw_wrapped(
+                    "Play a track in Apple Music to update Discord. If Music was already playing at launch, pause and resume once.",
+                    pad,
+                    33.0,
+                    cw - pad * 2.0,
+                    40.0,
+                    &empty_body_font,
+                    &NSColor::secondaryLabelColor(),
                 );
                 return;
             };
 
-            let badge_outer =
-                NSRect::new(NSPoint::new(cx + 80.0, cy + 104.0), NSSize::new(30.0, 30.0));
-            let badge_inner =
-                NSRect::new(NSPoint::new(cx + 82.5, cy + 106.5), NSSize::new(25.0, 25.0));
-
-            // Large Album Cover (88x88 rounded square with transparent cutout ring for artist badge)
+            // Album Artwork (76x76 rounded square with EvenOdd cutout for artist badge)
+            let art_size = 76.0;
             let art_rect =
-                NSRect::new(NSPoint::new(cx + 16.0, cy + 40.0), NSSize::new(88.0, 88.0));
+                NSRect::new(NSPoint::new(pad, pad), NSSize::new(art_size, art_size));
+            let badge_outer = NSRect::new(
+                NSPoint::new(pad + art_size - 22.0, pad + art_size - 22.0),
+                NSSize::new(26.0, 26.0),
+            );
+            let badge_inner = NSRect::new(
+                NSPoint::new(pad + art_size - 20.0, pad + art_size - 20.0),
+                NSSize::new(22.0, 22.0),
+            );
+
             if let Some(ref c) = ctx {
                 c.saveGraphicsState();
             }
@@ -149,10 +168,11 @@ define_class!(
             art_clip.appendBezierPathWithOvalInRect(badge_outer);
             art_clip.setWindingRule(NSWindingRule::EvenOdd);
             art_clip.addClip();
+
             if let Some(img) = &state.album_image {
                 img.drawInRect(art_rect);
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setFill();
+                NSColor::quaternaryLabelColor().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(art_rect, 8.0, 8.0)
                     .fill();
             }
@@ -160,7 +180,17 @@ define_class!(
                 c.restoreGraphicsState();
             }
 
-            // Circular Artist Badge Overlay (bottom-right of album cover)
+            // Subtle hairline border around artwork for Light/Dark edge contrast
+            let art_border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                inset_rect(art_rect, 0.25, 0.25),
+                8.0,
+                8.0,
+            );
+            NSColor::separatorColor().setStroke();
+            art_border.setLineWidth(0.5);
+            art_border.stroke();
+
+            // Circular Artist Avatar Overlay
             if let Some(ref c) = ctx {
                 c.saveGraphicsState();
             }
@@ -169,58 +199,91 @@ define_class!(
             if let Some(artist_img) = &state.artist_image {
                 artist_img.drawInRect(badge_inner);
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.345, 0.396, 0.949, 1.0).setFill();
+                NSColor::tertiaryLabelColor().setFill();
                 badge_clip.fill();
             }
             if let Some(ref c) = ctx {
                 c.restoreGraphicsState();
             }
 
-            // Track Title (Bold #FFFFFF), Artist, Album (#B5BAC1)
-            let text_x = cx + 118.0;
-            let text_w = (cx + cw) - text_x - 16.0;
+            // Track Metadata (secondaryLabelColor ensures high contrast in both Light & Dark Mode)
+            let text_x = pad + art_size + 12.0;
+            let text_w = cw - text_x - pad;
 
-            let title_font = unsafe { NSFont::systemFontOfSize_weight(15.0, NSFontWeightBold) };
-            let white = NSColor::whiteColor();
-            draw_text(&track.title, text_x, cy + 42.0, text_w, &title_font, &white);
+            let caption_font =
+                unsafe { NSFont::systemFontOfSize_weight(10.0, NSFontWeightSemibold) };
+            let title_font = unsafe { NSFont::systemFontOfSize_weight(14.0, NSFontWeightBold) };
+            let artist_font =
+                unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
+            let album_font =
+                unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightRegular) };
 
-            let sub_font = unsafe { NSFont::systemFontOfSize_weight(13.5, NSFontWeightRegular) };
-            draw_text(&track.artist, text_x, cy + 63.0, text_w, &sub_font, &muted);
-            draw_text(&track.album, text_x, cy + 82.0, text_w, &sub_font, &muted);
-
-            // Elapsed & Total Time + Progress Bar (translucent rail, #F2F3F5 fill)
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-
-            let elapsed_secs = if track.is_playing {
-                (now_ms.saturating_sub(track.start_ms) as f64 / 1000.0).min(track.duration_secs)
-            } else {
-                track.position_secs.min(track.duration_secs)
-            };
-
-            let elapsed_str = format_mm_ss(elapsed_secs);
-            let total_str = format_mm_ss(track.duration_secs);
-            let time_font =
-                unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(12.0, NSFontWeightRegular) };
-
-            draw_text(&elapsed_str, text_x, cy + 108.0, 44.0, &time_font, &muted);
-            draw_text(
-                &total_str,
-                cx + cw - 54.0,
-                cy + 108.0,
-                42.0,
-                &time_font,
-                &muted,
+            draw_single_line(
+                "LISTENING TO APPLE MUSIC",
+                text_x,
+                11.0,
+                text_w,
+                &caption_font,
+                &NSColor::secondaryLabelColor(),
+            );
+            draw_single_line(
+                &track.title,
+                text_x,
+                25.0,
+                text_w,
+                &title_font,
+                &NSColor::labelColor(),
+            );
+            draw_single_line(
+                &track.artist,
+                text_x,
+                44.0,
+                text_w,
+                &artist_font,
+                &NSColor::secondaryLabelColor(),
+            );
+            draw_single_line(
+                &track.album,
+                text_x,
+                61.0,
+                text_w,
+                &album_font,
+                &NSColor::secondaryLabelColor(),
             );
 
-            let bar_x = text_x + 46.0;
-            let bar_w = (cx + cw - 58.0) - bar_x;
-            let bar_y = cy + 114.0;
+            // Elapsed & Total Monospaced Timestamps + Adaptive Progress Bar
+            let elapsed_secs = track.expected_position_secs();
+            let elapsed_str = format_mm_ss(elapsed_secs);
+            let total_str = format_mm_ss(track.duration_secs);
+            let time_font = unsafe {
+                NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightRegular)
+            };
+
+            let row_y = 87.0;
+            let time_w = 38.0;
+            draw_single_line(
+                &elapsed_str,
+                text_x,
+                row_y,
+                time_w,
+                &time_font,
+                &NSColor::secondaryLabelColor(),
+            );
+            draw_single_line(
+                &total_str,
+                cw - pad - time_w,
+                row_y,
+                time_w,
+                &time_font,
+                &NSColor::secondaryLabelColor(),
+            );
+
+            let bar_x = text_x + time_w + 4.0;
+            let bar_w = (cw - pad - time_w - 6.0) - bar_x;
+            let bar_y = row_y + 5.5;
 
             let rail_rect = NSRect::new(NSPoint::new(bar_x, bar_y), NSSize::new(bar_w, 4.0));
-            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16).setFill();
+            NSColor::quaternaryLabelColor().setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rail_rect, 2.0, 2.0).fill();
 
             let ratio = if track.duration_secs > 0.0 {
@@ -230,18 +293,13 @@ define_class!(
             };
             let fill_rect =
                 NSRect::new(NSPoint::new(bar_x, bar_y), NSSize::new(bar_w * ratio, 4.0));
-            header_color.setFill();
+            let fill_color = if track.is_playing {
+                NSColor::labelColor()
+            } else {
+                NSColor::tertiaryLabelColor()
+            };
+            fill_color.setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(fill_rect, 2.0, 2.0).fill();
-
-            // Sync disclaimer footnote
-            draw_text(
-                disclaimer,
-                cx + 16.0,
-                cy + 139.0,
-                cw - 32.0,
-                &note_font,
-                &subtle,
-            );
         }
     }
 );
@@ -250,7 +308,6 @@ impl DiscordPreviewView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(CardViewIvars {
             state: RefCell::new(PreviewState::default()),
-            app_version: resolve_app_version(),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -261,7 +318,7 @@ impl DiscordPreviewView {
     }
 }
 
-fn resolve_app_version() -> String {
+pub fn resolve_app_version() -> String {
     let bundle_ver = NSBundle::mainBundle()
         .objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString"))
         .and_then(|obj| obj.downcast::<NSString>().ok())
@@ -277,6 +334,16 @@ pub fn nsimage_from_bytes(bytes: &[u8]) -> Option<Retained<NSImage>> {
     NSImage::initWithData(NSImage::alloc(), &data)
 }
 
+fn inset_rect(rect: NSRect, dx: f64, dy: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.origin.x + dx, rect.origin.y + dy),
+        NSSize::new(
+            (rect.size.width - dx * 2.0).max(0.0),
+            (rect.size.height - dy * 2.0).max(0.0),
+        ),
+    )
+}
+
 fn format_mm_ss(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     let m = total / 60;
@@ -284,9 +351,23 @@ fn format_mm_ss(secs: f64) -> String {
     format!("{m:02}:{s:02}")
 }
 
-fn build_attributed_string(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {
-    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let vals: [&AnyObject; 2] = [font, color];
+fn build_attributed_string(
+    text: &str,
+    font: &NSFont,
+    color: &NSColor,
+    line_break: NSLineBreakMode,
+) -> Retained<NSAttributedString> {
+    let style = NSMutableParagraphStyle::new();
+    style.setLineBreakMode(line_break);
+
+    let keys = unsafe {
+        [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ]
+    };
+    let vals: [&AnyObject; 3] = [font, color, &style];
     let attrs = NSDictionary::from_slices(&keys, &vals);
     let ns_str = NSString::from_str(text);
     unsafe {
@@ -298,19 +379,25 @@ fn build_attributed_string(text: &str, font: &NSFont, color: &NSColor) -> Retain
     }
 }
 
-fn draw_text(text: &str, x: f64, y: f64, width: f64, font: &NSFont, color: &NSColor) {
-    let attr_str = build_attributed_string(text, font, color);
-    let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, 22.0));
+fn draw_single_line(text: &str, x: f64, y: f64, width: f64, font: &NSFont, color: &NSColor) {
+    let attr_str = build_attributed_string(text, font, color, NSLineBreakMode::ByTruncatingTail);
+    let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width.max(0.0), 20.0));
     unsafe {
         let _: () = msg_send![&*attr_str, drawInRect: rect];
     }
 }
 
-fn draw_text_right_aligned(text: &str, right_x: f64, y: f64, font: &NSFont, color: &NSColor) {
-    let attr_str = build_attributed_string(text, font, color);
-    let text_size: NSSize = unsafe { msg_send![&*attr_str, size] };
-    let width = text_size.width.ceil() + 2.0;
-    let rect = NSRect::new(NSPoint::new(right_x - width, y), NSSize::new(width, 22.0));
+fn draw_wrapped(
+    text: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    font: &NSFont,
+    color: &NSColor,
+) {
+    let attr_str = build_attributed_string(text, font, color, NSLineBreakMode::ByWordWrapping);
+    let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width.max(0.0), height));
     unsafe {
         let _: () = msg_send![&*attr_str, drawInRect: rect];
     }

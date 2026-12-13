@@ -16,26 +16,31 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSApplication, NSApplicationActivationPolicy, NSBaselineOffsetAttributeName,
-    NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont,
-    NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSForegroundColorAttributeName,
-    NSImage, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSRunningApplication, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength, NSViewController,
+    NSApplication, NSApplicationActivationPolicy, NSBaselineOffsetAttributeName, NSBox, NSBoxType,
+    NSButton, NSButtonType, NSColor, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSLayoutAttribute,
+    NSLayoutConstraint, NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior, NSPopoverDelegate,
+    NSRunningApplication, NSStackView, NSStatusBar, NSStatusItem, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSViewController,
 };
 use objc2_foundation::{
-    ns_string, NSAttributedString, NSBundle, NSDictionary, NSNotification, NSNumber, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURLCache, NSUserDefaults,
+    ns_string, NSArray, NSAttributedString, NSBundle, NSDictionary, NSEdgeInsets, NSNotification,
+    NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
+    NSURLCache, NSUserDefaults,
 };
 
 use artwork::{ArtworkCache, ResolvedArtwork};
 use discord_ipc::{DiscordActivity, DiscordAssets, DiscordIpcClient, DiscordTimestamps};
 use music::{query_current_track, query_exact_position, MusicObserver, TrackInfo};
-use preview_ui::{nsimage_from_bytes, DiscordPreviewView, PreviewState};
+use preview_ui::{
+    nsimage_from_bytes, resolve_app_version, DiscordPreviewView, PreviewState, StatusDotView,
+    PREVIEW_H_ACTIVE, PREVIEW_H_EMPTY,
+};
 
 const LAUNCH_AGENT_LABEL: &str = "com.aptied.app";
-const POPOVER_W: f64 = 436.0;
-const POPOVER_H_COMPACT: f64 = 108.0;
-const POPOVER_H_FULL: f64 = 204.0;
+const POPOVER_W: f64 = 368.0;
+const CONTENT_W: f64 = POPOVER_W - 32.0; // 16 pt leading/trailing HIG margins
 const SEEK_DRIFT_THRESHOLD_SECS: f64 = 1.2;
 const SEEK_RPC_DEBOUNCE: Duration = Duration::from_millis(400);
 
@@ -126,10 +131,13 @@ pub(crate) struct AppController {
     current_art: ResolvedArtwork,
     cached_album_img: Option<Retained<NSImage>>,
     cached_artist_img: Option<Retained<NSImage>>,
+    root_view: Retained<NSView>,
+    status_dot: Retained<StatusDotView>,
+    status_label: Retained<NSTextField>,
+    more_button: Retained<NSButton>,
+    more_menu: Retained<NSMenu>,
     preview_view: Retained<DiscordPreviewView>,
-    login_checkbox: Retained<NSButton>,
-    preview_checkbox: Retained<NSButton>,
-    quit_button: Retained<NSButton>,
+    preview_height_constraint: Retained<NSLayoutConstraint>,
     popover: Retained<NSPopover>,
     status_item: Retained<NSStatusItem>,
     show_preview: bool,
@@ -198,24 +206,20 @@ impl AppController {
         }
     }
 
-    fn apply_popover_layout(&self) {
-        let pop_h = if self.show_preview {
-            POPOVER_H_FULL
+    fn update_popover_size(&self) {
+        let target_h = if self.current_track.is_some() {
+            PREVIEW_H_ACTIVE
         } else {
-            POPOVER_H_COMPACT
+            PREVIEW_H_EMPTY
         };
-        let ctrl_y = pop_h - 38.0;
+        self.preview_height_constraint.setConstant(target_h);
+        self.preview_view.setHidden(!self.show_preview);
 
-        let size = NSSize::new(POPOVER_W, pop_h);
-        self.preview_view.setFrameSize(size);
-        self.popover.setContentSize(size);
-
-        self.login_checkbox
-            .setFrameOrigin(NSPoint::new(22.0, ctrl_y));
-        self.preview_checkbox
-            .setFrameOrigin(NSPoint::new(152.0, ctrl_y));
-        self.quit_button
-            .setFrameOrigin(NSPoint::new(368.0, ctrl_y - 1.0));
+        self.root_view.layoutSubtreeIfNeeded();
+        let fitting = self.root_view.fittingSize();
+        if fitting.width > 0.0 && fitting.height > 0.0 {
+            self.popover.setContentSize(fitting);
+        }
     }
 
     fn sync_track(&mut self, track: Option<TrackInfo>) {
@@ -253,31 +257,6 @@ impl AppController {
         }
 
         self.update_timer();
-    }
-
-    fn poll_playback_drift(&mut self) {
-        let Some(track) = self.current_track.as_mut() else {
-            return;
-        };
-        if !track.is_playing {
-            return;
-        }
-
-        let Some(actual_pos) = query_exact_position() else {
-            return;
-        };
-
-        // Avoid emitting a redundant RPC packet in the final 1.5s before track rollover
-        if track.duration_secs > 0.0 && (track.duration_secs - actual_pos) < 1.5 {
-            return;
-        }
-
-        let expected_pos = track.expected_position_secs();
-        if (actual_pos - expected_pos).abs() > SEEK_DRIFT_THRESHOLD_SECS {
-            track.apply_seek(actual_pos);
-            self.pending_rpc_sync = Some(Instant::now() + SEEK_RPC_DEBOUNCE);
-            self.refresh_preview();
-        }
     }
 
     fn apply_resolved_artwork(&mut self, resolved: ResolvedArtwork) {
@@ -319,6 +298,30 @@ impl AppController {
         }
     }
 
+    fn poll_playback_drift(&mut self) {
+        let Some(track) = self.current_track.as_mut() else {
+            return;
+        };
+        if !track.is_playing {
+            return;
+        }
+
+        let Some(actual_pos) = query_exact_position() else {
+            return;
+        };
+
+        if track.duration_secs > 0.0 && (track.duration_secs - actual_pos) < 1.5 {
+            return;
+        }
+
+        let expected_pos = track.expected_position_secs();
+        if (actual_pos - expected_pos).abs() > SEEK_DRIFT_THRESHOLD_SECS {
+            track.apply_seek(actual_pos);
+            self.pending_rpc_sync = Some(Instant::now() + SEEK_RPC_DEBOUNCE);
+            self.refresh_preview();
+        }
+    }
+
     fn push_discord_activity(&mut self, track: &TrackInfo) {
         let activity = DiscordActivity {
             activity_type: 2,
@@ -347,13 +350,20 @@ impl AppController {
     }
 
     fn refresh_preview(&self) {
+        let connected = self.discord.is_connected();
+        self.status_dot.set_connected(connected);
+        self.status_label.setStringValue(if connected {
+            ns_string!("Connected")
+        } else {
+            ns_string!("Discord Offline")
+        });
+
         self.preview_view.update(PreviewState {
-            show_preview: self.show_preview,
             track: self.current_track.clone(),
             album_image: self.cached_album_img.clone(),
             artist_image: self.cached_artist_img.clone(),
-            discord_connected: self.discord.is_connected(),
         });
+        self.update_popover_size();
     }
 }
 
@@ -407,7 +417,6 @@ define_class!(
 
             let mut ctrl = self.ivars().controller.borrow_mut();
             ctrl.show_preview = enabled;
-            ctrl.apply_popover_layout();
 
             if enabled && ctrl.current_track.is_none() {
                 if let Some(track) = query_current_track() {
@@ -418,6 +427,20 @@ define_class!(
 
             ctrl.refresh_preview();
             ctrl.update_timer();
+        }
+
+        #[unsafe(method(showMoreMenu:))]
+        fn show_more_menu(&self, _sender: Option<&NSObject>) {
+            let ctrl = self.ivars().controller.borrow();
+            let menu = ctrl.more_menu.clone();
+            let button = ctrl.more_button.clone();
+            drop(ctrl);
+
+            let _: bool = menu.popUpMenuPositioningItem_atLocation_inView(
+                None,
+                NSPoint::new(0.0, -4.0),
+                Some(&button),
+            );
         }
 
         #[unsafe(method(togglePopover:))]
@@ -446,7 +469,7 @@ define_class!(
                 ctrl.refresh_preview();
             }
 
-            ctrl.apply_popover_layout();
+            ctrl.update_popover_size();
             if let Some(button) = ctrl.status_item.button(mtm) {
                 ctrl.popover.showRelativeToRect_ofView_preferredEdge(
                     button.bounds(),
@@ -498,62 +521,91 @@ define_class!(
     }
 );
 
-fn build_checkbox(
+fn build_native_checkbox(
     mtm: MainThreadMarker,
-    frame: NSRect,
     title: &NSString,
     checked: bool,
 ) -> Retained<NSButton> {
     let checkbox: Retained<NSButton> =
-        unsafe { msg_send![NSButton::alloc(mtm), initWithFrame: frame] };
+        unsafe { msg_send![NSButton::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    checkbox.setTranslatesAutoresizingMaskIntoConstraints(false);
     checkbox.setButtonType(NSButtonType::Switch);
     checkbox.setAllowsMixedState(false);
-
-    let font = unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) };
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.710, 0.729, 0.757, 1.0);
-    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let vals: [&AnyObject; 2] = [&font, &color];
-    let attrs = NSDictionary::from_slices(&keys, &vals);
-    let attr_title = unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            title,
-            Some(&attrs),
-        )
-    };
-    checkbox.setAttributedTitle(&attr_title);
-
+    checkbox.setControlSize(NSControlSize::Regular);
+    checkbox.setTitle(title);
+    let font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
+    checkbox.setFont(Some(&font));
     checkbox.setState(if checked {
         NSControlStateValueOn
     } else {
         NSControlStateValueOff
     });
-
     checkbox
 }
 
-fn build_quit_button(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSButton> {
+fn build_more_button(mtm: MainThreadMarker) -> Retained<NSButton> {
     let btn: Retained<NSButton> =
-        unsafe { msg_send![NSButton::alloc(mtm), initWithFrame: frame] };
+        unsafe { msg_send![NSButton::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    btn.setTranslatesAutoresizingMaskIntoConstraints(false);
     btn.setButtonType(NSButtonType::MomentaryChange);
     btn.setBordered(false);
-    btn.setKeyEquivalent(ns_string!("q"));
+    btn.setToolTip(Some(ns_string!("More options")));
 
-    let font = unsafe { NSFont::systemFontOfSize_weight(12.5, NSFontWeightMedium) };
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(0.710, 0.729, 0.757, 1.0);
-    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let vals: [&AnyObject; 2] = [&font, &color];
-    let attrs = NSDictionary::from_slices(&keys, &vals);
-    let attr_title = unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            ns_string!("Quit"),
-            Some(&attrs),
-        )
-    };
-    btn.setAttributedTitle(&attr_title);
+    if let Some(symbol) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        ns_string!("ellipsis.circle"),
+        Some(ns_string!("More options")),
+    ) {
+        let cfg = unsafe {
+            NSImageSymbolConfiguration::configurationWithPointSize_weight(14.5, NSFontWeightMedium)
+        };
+        let configured = symbol.imageWithSymbolConfiguration(&cfg).unwrap_or(symbol);
+        configured.setTemplate(true);
+        btn.setImage(Some(&configured));
+        btn.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+    } else {
+        btn.setTitle(ns_string!("…"));
+    }
+
+    NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
+        &*btn.widthAnchor().constraintEqualToConstant(22.0),
+        &*btn.heightAnchor().constraintEqualToConstant(22.0),
+    ]));
 
     btn
+}
+
+fn build_more_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+
+    let version_str = NSString::from_str(&format!("aptied {}", resolve_app_version()));
+    let version_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &version_str,
+            None,
+            ns_string!(""),
+        )
+    };
+    version_item.setEnabled(false);
+    menu.addItem(&version_item);
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let quit_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Quit aptied"),
+            Some(objc2::sel!(terminate:)),
+            ns_string!("q"),
+        )
+    };
+    unsafe {
+        quit_item.setTarget(Some(app));
+    }
+    menu.addItem(&quit_item);
+
+    menu
 }
 
 fn main() {
@@ -574,58 +626,158 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let initial_show_preview = load_show_preview_pref();
-    let initial_pop_h = if initial_show_preview {
-        POPOVER_H_FULL
-    } else {
-        POPOVER_H_COMPACT
-    };
-    let initial_ctrl_y = initial_pop_h - 38.0;
 
-    let view_frame = NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(POPOVER_W, initial_pop_h),
-    );
-    let preview_view = DiscordPreviewView::new(mtm, view_frame);
+    let root_view: Retained<NSView> =
+        unsafe { msg_send![NSView::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    root_view.setTranslatesAutoresizingMaskIntoConstraints(false);
 
-    let login_frame = NSRect::new(NSPoint::new(22.0, initial_ctrl_y), NSSize::new(124.0, 20.0));
-    let login_checkbox = build_checkbox(
+    // 1. Header Bar: "aptied" + accessible status pill + overflow menu ("…")
+    let header_row: Retained<NSView> =
+        unsafe { msg_send![NSView::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    header_row.setTranslatesAutoresizingMaskIntoConstraints(false);
+
+    let title_label = NSTextField::labelWithString(ns_string!("aptied"), mtm);
+    title_label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let title_font = unsafe { NSFont::systemFontOfSize_weight(13.0, NSFontWeightSemibold) };
+    title_label.setFont(Some(&title_font));
+    title_label.setTextColor(Some(&NSColor::labelColor()));
+
+    let status_dot = StatusDotView::new(mtm);
+    let status_label = NSTextField::labelWithString(ns_string!("Discord Offline"), mtm);
+    status_label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let status_font = unsafe { NSFont::systemFontOfSize_weight(11.5, NSFontWeightMedium) };
+    status_label.setFont(Some(&status_font));
+    status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
+    let more_button = build_more_button(mtm);
+    let more_menu = build_more_menu(mtm, &app);
+
+    header_row.addSubview(&title_label);
+    header_row.addSubview(&status_dot);
+    header_row.addSubview(&status_label);
+    header_row.addSubview(&more_button);
+
+    NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
+        &*header_row.widthAnchor().constraintEqualToConstant(CONTENT_W),
+        &*header_row.heightAnchor().constraintEqualToConstant(22.0),
+        &*title_label
+            .leadingAnchor()
+            .constraintEqualToAnchor(&header_row.leadingAnchor()),
+        &*title_label
+            .centerYAnchor()
+            .constraintEqualToAnchor(&header_row.centerYAnchor()),
+        &*more_button
+            .trailingAnchor()
+            .constraintEqualToAnchor(&header_row.trailingAnchor()),
+        &*more_button
+            .centerYAnchor()
+            .constraintEqualToAnchor(&header_row.centerYAnchor()),
+        &*status_label
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&more_button.leadingAnchor(), -8.0),
+        &*status_label
+            .centerYAnchor()
+            .constraintEqualToAnchor(&header_row.centerYAnchor()),
+        &*status_dot
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&status_label.leadingAnchor(), -5.0),
+        &*status_dot
+            .centerYAnchor()
+            .constraintEqualToAnchor(&header_row.centerYAnchor()),
+    ]));
+
+    // 2. Adaptive Discord Rich Presence Preview Card
+    let preview_view = DiscordPreviewView::new(
         mtm,
-        login_frame,
+        NSRect::new(NSPoint::ZERO, NSSize::new(CONTENT_W, PREVIEW_H_EMPTY)),
+    );
+    preview_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    preview_view.setHidden(!initial_show_preview);
+    let preview_height_constraint = preview_view
+        .heightAnchor()
+        .constraintEqualToConstant(PREVIEW_H_EMPTY);
+
+    NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
+        &*preview_view
+            .widthAnchor()
+            .constraintEqualToConstant(CONTENT_W),
+        &*preview_height_constraint,
+    ]));
+
+    // 3. Hairline Separator
+    let separator = NSBox::new(mtm);
+    separator.setTranslatesAutoresizingMaskIntoConstraints(false);
+    separator.setBoxType(NSBoxType::Separator);
+    NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
+        &*separator.widthAnchor().constraintEqualToConstant(CONTENT_W),
+    ]));
+
+    // 4. Settings Footer Stack
+    let login_checkbox = build_native_checkbox(
+        mtm,
         ns_string!("Start at login"),
         is_launch_at_login_enabled(),
     );
-    preview_view.addSubview(&login_checkbox);
+    let preview_checkbox =
+        build_native_checkbox(mtm, ns_string!("Show preview"), initial_show_preview);
 
-    let preview_frame = NSRect::new(
-        NSPoint::new(152.0, initial_ctrl_y),
-        NSSize::new(120.0, 20.0),
-    );
-    let preview_checkbox = build_checkbox(
-        mtm,
-        preview_frame,
-        ns_string!("Show preview"),
-        initial_show_preview,
-    );
-    preview_view.addSubview(&preview_checkbox);
+    let controls_stack = NSStackView::new(mtm);
+    controls_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    controls_stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    controls_stack.setAlignment(NSLayoutAttribute::Leading);
+    controls_stack.setSpacing(8.0);
+    controls_stack.addArrangedSubview(&login_checkbox);
+    controls_stack.addArrangedSubview(&preview_checkbox);
+    NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
+        &*controls_stack
+            .widthAnchor()
+            .constraintEqualToConstant(CONTENT_W),
+    ]));
 
-    let quit_frame = NSRect::new(
-        NSPoint::new(368.0, initial_ctrl_y - 1.0),
-        NSSize::new(48.0, 22.0),
-    );
-    let quit_button = build_quit_button(mtm, quit_frame);
-    preview_view.addSubview(&quit_button);
+    // Main Vertical Stack
+    let main_stack = NSStackView::new(mtm);
+    main_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    main_stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    main_stack.setAlignment(NSLayoutAttribute::Leading);
+    main_stack.setSpacing(12.0);
+    main_stack.setEdgeInsets(NSEdgeInsets {
+        top: 14.0,
+        left: 16.0,
+        bottom: 14.0,
+        right: 16.0,
+    });
+    main_stack.setDetachesHiddenViews(true);
+
+    main_stack.addArrangedSubview(&header_row);
+    main_stack.addArrangedSubview(&preview_view);
+    main_stack.addArrangedSubview(&separator);
+    main_stack.addArrangedSubview(&controls_stack);
+
+    root_view.addSubview(&main_stack);
+    NSLayoutConstraint::activateConstraints(&NSArray::from_slice(&[
+        &*root_view.widthAnchor().constraintEqualToConstant(POPOVER_W),
+        &*main_stack
+            .topAnchor()
+            .constraintEqualToAnchor(&root_view.topAnchor()),
+        &*main_stack
+            .bottomAnchor()
+            .constraintEqualToAnchor(&root_view.bottomAnchor()),
+        &*main_stack
+            .leadingAnchor()
+            .constraintEqualToAnchor(&root_view.leadingAnchor()),
+        &*main_stack
+            .trailingAnchor()
+            .constraintEqualToAnchor(&root_view.trailingAnchor()),
+    ]));
 
     let view_controller = NSViewController::new(mtm);
-    view_controller.setView(&preview_view);
+    view_controller.setView(&root_view);
 
+    // Inherit system Light/Dark appearance and native popover translucency
     let popover = NSPopover::new(mtm);
     popover.setBehavior(NSPopoverBehavior::Transient);
     popover.setAnimates(true);
-    popover.setContentSize(NSSize::new(POPOVER_W, initial_pop_h));
     popover.setContentViewController(Some(&view_controller));
-    if let Some(dark) = NSAppearance::appearanceNamed(ns_string!("NSAppearanceNameDarkAqua")) {
-        popover.setAppearance(Some(&dark));
-    }
 
     let status_bar = NSStatusBar::systemStatusBar();
     let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
@@ -653,10 +805,13 @@ fn main() {
         current_art: ResolvedArtwork::default(),
         cached_album_img: None,
         cached_artist_img: None,
+        root_view,
+        status_dot,
+        status_label,
+        more_button: more_button.clone(),
+        more_menu,
         preview_view,
-        login_checkbox: login_checkbox.clone(),
-        preview_checkbox: preview_checkbox.clone(),
-        quit_button: quit_button.clone(),
+        preview_height_constraint,
         popover: popover.clone(),
         status_item: status_item.clone(),
         show_preview: initial_show_preview,
@@ -693,8 +848,8 @@ fn main() {
         preview_checkbox.setTarget(Some(&handler));
         preview_checkbox.setAction(Some(objc2::sel!(toggleShowPreview:)));
 
-        quit_button.setTarget(Some(&app));
-        quit_button.setAction(Some(objc2::sel!(terminate:)));
+        more_button.setTarget(Some(&handler));
+        more_button.setAction(Some(objc2::sel!(showMoreMenu:)));
     }
 
     {
