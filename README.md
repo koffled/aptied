@@ -25,15 +25,6 @@ Note 1: About performance, it has a 44 MB\~ish memory footprint, `0.5%`-`3.5%` i
 
 Note 2: If Apple Music was already playing before aptied launched, just pause and resume playback at least once, so macOS broadcasts a playback state notification to sync the track.
 
-### Current Project Structure
-
-| Source | Description |
-|--|--|
-| src/main.rs | AppKit status item, popover layout, timer state machine, and preferences |
-| src/music.rs | Apple Music distributed notification observer and track metadata queries |
-| src/discord_ipc.rs | Local Discord IPC Unix socket client and Rich Presence payload framing |
-| src/artwork.rs | Asynchronous album and artist artwork resolution and disk cache |
-| src/preview_ui.rs | Custom CoreGraphics/AppKit Discord Activity Card view |
 
 ### Building
 #### Requirements
