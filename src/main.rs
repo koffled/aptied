@@ -29,13 +29,15 @@ use objc2_foundation::{
 
 use artwork::{ArtworkCache, ResolvedArtwork};
 use discord_ipc::{DiscordActivity, DiscordAssets, DiscordIpcClient, DiscordTimestamps};
-use music::{query_current_track, MusicObserver, TrackInfo};
+use music::{query_current_track, query_exact_position, MusicObserver, TrackInfo};
 use preview_ui::{nsimage_from_bytes, DiscordPreviewView, PreviewState};
 
 const LAUNCH_AGENT_LABEL: &str = "com.aptied.app";
 const POPOVER_W: f64 = 436.0;
 const POPOVER_H_COMPACT: f64 = 108.0;
 const POPOVER_H_FULL: f64 = 204.0;
+const SEEK_DRIFT_THRESHOLD_SECS: f64 = 1.2;
+const SEEK_RPC_DEBOUNCE: Duration = Duration::from_millis(400);
 
 fn load_show_preview_pref() -> bool {
     let defaults = NSUserDefaults::standardUserDefaults();
@@ -112,8 +114,9 @@ fn set_launch_at_login(enabled: bool) {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TimerMode {
     Off,
-    Fast, // 1.0s: popover open or artwork resolution in flight
-    Slow, // 5.0s: popover hidden, track playing, waiting for Discord IPC
+    Fast,    // 1.0s: popover open, artwork resolving, or seek RPC debounce pending
+    Playing, // 1.5s: popover hidden, track playing (background slider seek detection)
+    Slow,    // 5.0s: waiting for Discord IPC while not playing
 }
 
 pub(crate) struct AppController {
@@ -134,18 +137,23 @@ pub(crate) struct AppController {
     art_tx: mpsc::Sender<(String, String, ResolvedArtwork)>,
     art_rx: mpsc::Receiver<(String, String, ResolvedArtwork)>,
     pending_artwork: bool,
+    pending_rpc_sync: Option<Instant>,
     timer: Option<Retained<AnyObject>>,
     timer_mode: TimerMode,
     timer_target: *const AnyObject,
 }
 
 impl AppController {
+    fn is_playing(&self) -> bool {
+        self.current_track.as_ref().is_some_and(|t| t.is_playing)
+    }
+
     fn desired_timer_mode(&self) -> TimerMode {
-        if self.popover.isShown() || self.pending_artwork {
+        if self.popover.isShown() || self.pending_artwork || self.pending_rpc_sync.is_some() {
             TimerMode::Fast
-        } else if !self.discord.is_connected()
-            && self.current_track.as_ref().is_some_and(|t| t.is_playing)
-        {
+        } else if self.is_playing() {
+            TimerMode::Playing
+        } else if !self.discord.is_connected() {
             TimerMode::Slow
         } else {
             TimerMode::Off
@@ -168,6 +176,7 @@ impl AppController {
         let interval = match desired {
             TimerMode::Off => return,
             TimerMode::Fast => 1.0f64,
+            TimerMode::Playing => 1.5f64,
             TimerMode::Slow => 5.0f64,
         };
 
@@ -211,6 +220,7 @@ impl AppController {
 
     fn sync_track(&mut self, track: Option<TrackInfo>) {
         self.current_track = track.clone();
+        self.pending_rpc_sync = None;
 
         match track {
             None => {
@@ -243,6 +253,31 @@ impl AppController {
         }
 
         self.update_timer();
+    }
+
+    fn poll_playback_drift(&mut self) {
+        let Some(track) = self.current_track.as_mut() else {
+            return;
+        };
+        if !track.is_playing {
+            return;
+        }
+
+        let Some(actual_pos) = query_exact_position() else {
+            return;
+        };
+
+        // Avoid emitting a redundant RPC packet in the final 1.5s before track rollover
+        if track.duration_secs > 0.0 && (track.duration_secs - actual_pos) < 1.5 {
+            return;
+        }
+
+        let expected_pos = track.expected_position_secs();
+        if (actual_pos - expected_pos).abs() > SEEK_DRIFT_THRESHOLD_SECS {
+            track.apply_seek(actual_pos);
+            self.pending_rpc_sync = Some(Instant::now() + SEEK_RPC_DEBOUNCE);
+            self.refresh_preview();
+        }
     }
 
     fn apply_resolved_artwork(&mut self, resolved: ResolvedArtwork) {
@@ -428,6 +463,19 @@ define_class!(
 
             if ctrl.pending_artwork {
                 ctrl.drain_artwork_results();
+            }
+
+            ctrl.poll_playback_drift();
+
+            if let Some(deadline) = ctrl.pending_rpc_sync {
+                if Instant::now() >= deadline {
+                    ctrl.pending_rpc_sync = None;
+                    if let Some(t) = ctrl.current_track.clone() {
+                        if t.is_playing {
+                            ctrl.push_discord_activity(&t);
+                        }
+                    }
+                }
             }
 
             if !ctrl.discord.is_connected() {
@@ -616,6 +664,7 @@ fn main() {
         art_tx,
         art_rx,
         pending_artwork: false,
+        pending_rpc_sync: None,
         timer: None,
         timer_mode: TimerMode::Off,
         timer_target: ptr::null(),

@@ -1,15 +1,18 @@
 use std::ptr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
+use objc2::{class, define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::{
     ns_string, NSAppleEventDescriptor, NSAppleScript, NSDictionary,
     NSDistributedNotificationCenter, NSNotification, NSNumber, NSObject, NSObjectProtocol,
     NSString,
 };
+
+#[link(name = "ScriptingBridge", kind = "framework")]
+extern "C" {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackInfo {
@@ -19,6 +22,8 @@ pub struct TrackInfo {
     pub album: String,
     pub duration_secs: f64,
     pub position_secs: f64,
+    pub anchor_pos_secs: f64,
+    pub anchor_instant: Instant,
     pub start_ms: u64,
     pub end_ms: u64,
 }
@@ -33,6 +38,31 @@ impl TrackInfo {
         let dur_ms = (self.duration_secs.max(0.0) * 1000.0) as u64;
         self.start_ms = now_ms.saturating_sub(pos_ms);
         self.end_ms = self.start_ms.saturating_add(dur_ms);
+    }
+
+    pub fn expected_position_secs(&self) -> f64 {
+        let raw = if self.is_playing {
+            self.anchor_pos_secs + self.anchor_instant.elapsed().as_secs_f64()
+        } else {
+            self.position_secs
+        };
+        if self.duration_secs > 0.0 {
+            raw.clamp(0.0, self.duration_secs)
+        } else {
+            raw.max(0.0)
+        }
+    }
+
+    pub fn apply_seek(&mut self, new_pos_secs: f64) {
+        let clamped = if self.duration_secs > 0.0 {
+            new_pos_secs.clamp(0.0, self.duration_secs)
+        } else {
+            new_pos_secs.max(0.0)
+        };
+        self.position_secs = clamped;
+        self.anchor_pos_secs = clamped;
+        self.anchor_instant = Instant::now();
+        self.recompute_timestamps();
     }
 }
 
@@ -117,6 +147,8 @@ pub fn query_current_track() -> Option<TrackInfo> {
         album: parts[3].trim().to_string(),
         duration_secs,
         position_secs,
+        anchor_pos_secs: position_secs,
+        anchor_instant: Instant::now(),
         start_ms: 0,
         end_ms: 0,
     };
@@ -159,14 +191,20 @@ pub fn parse_notification(notif: &NSNotification) -> Option<TrackInfo> {
         .unwrap_or(0.0);
 
     let position_secs = query_exact_position().unwrap_or(0.0);
+    let is_playing = matches!(
+        state_str.as_str(),
+        "Playing" | "Fast Forwarding" | "Rewinding"
+    );
 
     let mut info = TrackInfo {
-        is_playing: state_str == "Playing",
+        is_playing,
         title,
         artist,
         album,
         duration_secs: total_ms / 1000.0,
         position_secs,
+        anchor_pos_secs: position_secs,
+        anchor_instant: Instant::now(),
         start_ms: 0,
         end_ms: 0,
     };
@@ -174,13 +212,29 @@ pub fn parse_notification(notif: &NSNotification) -> Option<TrackInfo> {
     Some(info)
 }
 
-fn query_exact_position() -> Option<f64> {
+/// Queries Music.app's `playerPosition` via ScriptingBridge (~0.3 ms, zero AppleScript compilation).
+pub fn query_exact_position() -> Option<f64> {
     if !is_music_app_running() {
         return None;
     }
-    let source = ns_string!(r#"tell application "Music" to return (player position as string)"#);
-    let val = run_applescript(source)?;
-    val.replace(',', ".").parse::<f64>().ok()
+
+    autoreleasepool(|_| unsafe {
+        let bundle_id = ns_string!("com.apple.Music");
+        let app: *mut AnyObject = msg_send![
+            class!(SBApplication),
+            applicationWithBundleIdentifier: bundle_id
+        ];
+        if app.is_null() {
+            return None;
+        }
+
+        let pos: f64 = msg_send![app, playerPosition];
+        if pos.is_finite() && pos >= 0.0 {
+            Some(pos)
+        } else {
+            None
+        }
+    })
 }
 
 pub struct ObserverIvars {

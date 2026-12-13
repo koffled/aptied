@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -199,16 +198,7 @@ define_class!(
             draw_text(&track.album, text_x, cy + 82.0, text_w, &sub_font, &muted);
 
             // Elapsed & Total Time + Progress Bar (#4E5058 rail, #F2F3F5 fill)
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-
-            let elapsed_secs = if track.is_playing {
-                (now_ms.saturating_sub(track.start_ms) as f64 / 1000.0).min(track.duration_secs)
-            } else {
-                track.position_secs.min(track.duration_secs)
-            };
+            let elapsed_secs = track.expected_position_secs();
 
             let elapsed_str = format_mm_ss(elapsed_secs);
             let total_str = format_mm_ss(track.duration_secs);
