@@ -2,9 +2,8 @@ mod artwork;
 mod controller;
 mod discord_ipc;
 mod music;
-mod popover;
 mod prefs;
-mod preview_ui;
+mod ui;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication};
@@ -12,7 +11,7 @@ use objc2_foundation::{NSBundle, NSURLCache};
 
 use controller::{wire_handlers, AppController};
 use music::MusicObserver;
-use popover::build_popover_ui;
+use ui::build_popover_ui;
 use prefs::{is_launch_at_login_enabled, load_show_preview_pref};
 
 fn main() {

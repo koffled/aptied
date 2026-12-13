@@ -10,29 +10,38 @@ use objc2_app_kit::{
     NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSViewController,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSAttributedString, NSDictionary, NSEdgeInsets, NSNumber, NSPoint, NSRect,
-    NSSize, NSString,
+    ns_string, NSArray, NSAttributedString, NSBundle, NSDictionary, NSEdgeInsets, NSNumber,
+    NSPoint, NSRect, NSSize, NSString,
 };
 
-use crate::preview_ui::{
-    resolve_app_version, DiscordPreviewView, StatusDotView, PREVIEW_H_EMPTY,
-};
+use super::preview::{DiscordPreviewView, StatusDotView, PREVIEW_H_EMPTY};
 
 pub(crate) const POPOVER_W: f64 = 368.0;
 const CONTENT_W: f64 = POPOVER_W - 32.0; // 16 pt leading/trailing HIG margins
 
 pub(crate) struct PopoverWidgets {
-    pub root_view: Retained<NSView>,
-    pub status_dot: Retained<StatusDotView>,
-    pub status_label: Retained<NSTextField>,
-    pub more_button: Retained<NSButton>,
-    pub more_menu: Retained<NSMenu>,
-    pub preview_view: Retained<DiscordPreviewView>,
-    pub preview_height_constraint: Retained<NSLayoutConstraint>,
-    pub login_checkbox: Retained<NSButton>,
-    pub preview_checkbox: Retained<NSButton>,
-    pub popover: Retained<NSPopover>,
-    pub status_item: Retained<NSStatusItem>,
+    pub(crate) root_view: Retained<NSView>,
+    pub(crate) status_dot: Retained<StatusDotView>,
+    pub(crate) status_label: Retained<NSTextField>,
+    pub(crate) more_button: Retained<NSButton>,
+    pub(crate) more_menu: Retained<NSMenu>,
+    pub(crate) preview_view: Retained<DiscordPreviewView>,
+    pub(crate) preview_height_constraint: Retained<NSLayoutConstraint>,
+    pub(crate) login_checkbox: Retained<NSButton>,
+    pub(crate) preview_checkbox: Retained<NSButton>,
+    pub(crate) popover: Retained<NSPopover>,
+    pub(crate) status_item: Retained<NSStatusItem>,
+}
+
+fn resolve_app_version() -> String {
+    let bundle_ver = NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString"))
+        .and_then(|obj| obj.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with("$("));
+
+    let ver = bundle_ver.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    format!("v{ver}")
 }
 
 fn build_native_checkbox(

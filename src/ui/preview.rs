@@ -10,31 +10,30 @@ use objc2_app_kit::{
     NSParagraphStyleAttributeName, NSView, NSWindingRule,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSAttributedString, NSBundle, NSData, NSDictionary, NSPoint, NSRect,
-    NSSize, NSString,
+    NSArray, NSAttributedString, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::music::TrackInfo;
 
-pub const PREVIEW_H_ACTIVE: f64 = 116.0;
-pub const PREVIEW_H_EMPTY: f64 = 84.0;
+pub(crate) const PREVIEW_H_ACTIVE: f64 = 116.0;
+pub(crate) const PREVIEW_H_EMPTY: f64 = 84.0;
 
 #[derive(Clone, Default)]
-pub struct PreviewState {
-    pub track: Option<TrackInfo>,
-    pub album_image: Option<Retained<NSImage>>,
-    pub artist_image: Option<Retained<NSImage>>,
+pub(crate) struct PreviewState {
+    pub(crate) track: Option<TrackInfo>,
+    pub(crate) album_image: Option<Retained<NSImage>>,
+    pub(crate) artist_image: Option<Retained<NSImage>>,
 }
 
-pub struct StatusDotIvars {
-    pub connected: Cell<bool>,
+pub(crate) struct StatusDotIvars {
+    pub(crate) connected: Cell<bool>,
 }
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = StatusDotIvars]
-    pub struct StatusDotView;
+    pub(crate) struct StatusDotView;
 
     impl StatusDotView {
         #[unsafe(method(isOpaque))]
@@ -56,7 +55,7 @@ define_class!(
 );
 
 impl StatusDotView {
-    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+    pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(StatusDotIvars {
             connected: Cell::new(false),
         });
@@ -69,7 +68,7 @@ impl StatusDotView {
         view
     }
 
-    pub fn set_connected(&self, connected: bool) {
+    pub(crate) fn set_connected(&self, connected: bool) {
         if self.ivars().connected.get() != connected {
             self.ivars().connected.set(connected);
             self.setNeedsDisplay(true);
@@ -77,15 +76,15 @@ impl StatusDotView {
     }
 }
 
-pub struct CardViewIvars {
-    pub state: RefCell<PreviewState>,
+pub(crate) struct CardViewIvars {
+    pub(crate) state: RefCell<PreviewState>,
 }
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = CardViewIvars]
-    pub struct DiscordPreviewView;
+    pub(crate) struct DiscordPreviewView;
 
     impl DiscordPreviewView {
         #[unsafe(method(isFlipped))]
@@ -206,7 +205,7 @@ define_class!(
                 c.restoreGraphicsState();
             }
 
-            // Track Metadata (secondaryLabelColor ensures high contrast in both Light & Dark Mode)
+            // Track Metadata
             let text_x = pad + art_size + 12.0;
             let text_w = cw - text_x - pad;
 
@@ -305,31 +304,20 @@ define_class!(
 );
 
 impl DiscordPreviewView {
-    pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+    pub(crate) fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(CardViewIvars {
             state: RefCell::new(PreviewState::default()),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    pub fn update(&self, new_state: PreviewState) {
+    pub(crate) fn update(&self, new_state: PreviewState) {
         *self.ivars().state.borrow_mut() = new_state;
         self.setNeedsDisplay(true);
     }
 }
 
-pub fn resolve_app_version() -> String {
-    let bundle_ver = NSBundle::mainBundle()
-        .objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString"))
-        .and_then(|obj| obj.downcast::<NSString>().ok())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty() && !s.starts_with("$("));
-
-    let ver = bundle_ver.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    format!("v{ver}")
-}
-
-pub fn nsimage_from_bytes(bytes: &[u8]) -> Option<Retained<NSImage>> {
+pub(crate) fn nsimage_from_bytes(bytes: &[u8]) -> Option<Retained<NSImage>> {
     let data = NSData::with_bytes(bytes);
     NSImage::initWithData(NSImage::alloc(), &data)
 }

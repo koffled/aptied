@@ -16,11 +16,10 @@ use objc2_foundation::{ns_string, NSNotification, NSObject, NSObjectProtocol, NS
 use crate::artwork::{cache_key, ArtworkCache, ResolvedArtwork};
 use crate::discord_ipc::{DiscordActivity, DiscordAssets, DiscordIpcClient, DiscordTimestamps};
 use crate::music::{query_current_track, query_exact_position, TrackInfo};
-use crate::popover::PopoverWidgets;
 use crate::prefs::{save_show_preview_pref, set_launch_at_login};
-use crate::preview_ui::{
-    nsimage_from_bytes, DiscordPreviewView, PreviewState, StatusDotView, PREVIEW_H_ACTIVE,
-    PREVIEW_H_EMPTY,
+use crate::ui::{
+    nsimage_from_bytes, DiscordPreviewView, PopoverWidgets, PreviewState, StatusDotView,
+    PREVIEW_H_ACTIVE, PREVIEW_H_EMPTY,
 };
 
 const SEEK_DRIFT_THRESHOLD_SECS: f64 = 1.2;
