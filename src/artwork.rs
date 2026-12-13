@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use objc2_foundation::{NSData, NSString, NSURL};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResolvedArtwork {
@@ -29,10 +29,12 @@ struct CacheEnvelope {
 #[derive(Clone)]
 pub struct ArtworkCache {
     inner: Arc<Mutex<HashMap<String, ResolvedArtwork>>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    attempted_session: Arc<Mutex<HashSet<String>>>,
     cache_path: PathBuf,
 }
 
-fn cache_key(artist: &str, album: &str, title: &str) -> String {
+pub fn cache_key(artist: &str, album: &str, title: &str) -> String {
     let a = artist.trim().to_lowercase();
     let alb = album.trim().to_lowercase();
     if alb.is_empty() {
@@ -58,6 +60,8 @@ impl ArtworkCache {
 
         Self {
             inner: Arc::new(Mutex::new(map)),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            attempted_session: Arc::new(Mutex::new(HashSet::new())),
             cache_path,
         }
     }
@@ -67,6 +71,26 @@ impl ArtworkCache {
         self.inner.lock().ok()?.get(&key).cloned()
     }
 
+    pub fn needs_fetch(&self, artist: &str, album: &str, title: &str) -> bool {
+        let key = cache_key(artist, album, title);
+        let already_tried = self
+            .attempted_session
+            .lock()
+            .map(|g| g.contains(&key))
+            .unwrap_or(false);
+
+        match self.get(artist, album, title) {
+            None => true,
+            Some(c) => {
+                let missing_album_bytes = c.album_url.is_some() && c.album_bytes.is_none();
+                let missing_artist_bytes = c.artist_url.is_some() && c.artist_bytes.is_none();
+                let missing_any_url =
+                    !already_tried && (c.album_url.is_none() || c.artist_url.is_none());
+                missing_album_bytes || missing_artist_bytes || missing_any_url
+            }
+        }
+    }
+
     pub fn resolve_async<F>(&self, artist: String, album: String, title: String, on_done: F)
     where
         F: FnOnce(ResolvedArtwork) + Send + 'static,
@@ -74,26 +98,56 @@ impl ArtworkCache {
         let key = cache_key(&artist, &album, &title);
         let existing = self.get(&artist, &album, &title);
 
-        if let Some(ref cached) = existing {
-            if cached.album_bytes.is_some() || cached.album_url.is_none() {
-                on_done(cached.clone());
+        if !self.needs_fetch(&artist, &album, &title) {
+            on_done(existing.unwrap_or_default());
+            return;
+        }
+
+        if let Ok(mut flight) = self.in_flight.lock() {
+            if !flight.insert(key.clone()) {
                 return;
             }
         }
 
         let cache = self.clone();
         thread::spawn(move || {
-            let (album_url, artist_url) = if let Some(c) = existing {
-                (c.album_url, c.artist_url)
-            } else {
-                (
-                    fetch_itunes_album_art(&artist, &album, &title),
-                    fetch_deezer_artist_art(&artist),
-                )
+            let already_tried = cache
+                .attempted_session
+                .lock()
+                .map(|g| g.contains(&key))
+                .unwrap_or(false);
+
+            let (prev_album_url, prev_artist_url, prev_album_bytes, prev_artist_bytes) =
+                match existing {
+                    Some(c) => (c.album_url, c.artist_url, c.album_bytes, c.artist_bytes),
+                    None => (None, None, None, None),
+                };
+
+            let album_url = match prev_album_url {
+                Some(url) => Some(url),
+                None if !already_tried => fetch_itunes_album_art(&artist, &album, &title),
+                None => None,
             };
 
-            let album_bytes = album_url.as_deref().and_then(http_get_bytes);
-            let artist_bytes = artist_url.as_deref().and_then(http_get_bytes);
+            let artist_url = match prev_artist_url {
+                Some(url) => Some(url),
+                None if !already_tried => fetch_deezer_artist_art(&artist),
+                None => None,
+            };
+
+            if let Ok(mut tried) = cache.attempted_session.lock() {
+                tried.insert(key.clone());
+            }
+
+            let album_bytes = match prev_album_bytes {
+                Some(bytes) => Some(bytes),
+                None => album_url.as_deref().and_then(http_get_bytes),
+            };
+
+            let artist_bytes = match prev_artist_bytes {
+                Some(bytes) => Some(bytes),
+                None => artist_url.as_deref().and_then(http_get_bytes),
+            };
 
             let resolved = ResolvedArtwork {
                 album_url,
@@ -104,7 +158,7 @@ impl ArtworkCache {
 
             if resolved.album_url.is_some() || resolved.artist_url.is_some() {
                 if let Ok(mut guard) = cache.inner.lock() {
-                    guard.insert(key, resolved.clone());
+                    guard.insert(key.clone(), resolved.clone());
                     let envelope = CacheEnvelope {
                         version: CACHE_VERSION,
                         entries: guard.clone(),
@@ -114,6 +168,11 @@ impl ArtworkCache {
                     }
                 }
             }
+
+            if let Ok(mut flight) = cache.in_flight.lock() {
+                flight.remove(&key);
+            }
+
             on_done(resolved);
         });
     }
@@ -126,7 +185,7 @@ fn percent_encode(input: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char);
             }
-            b' ' => out.push('+'),
+            b' ' => out.push_str("%20"),
             _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
@@ -136,7 +195,12 @@ fn percent_encode(input: &str) -> String {
 fn http_get_bytes(url_str: &str) -> Option<Vec<u8>> {
     let ns_url = NSURL::URLWithString(&NSString::from_str(url_str))?;
     let data = NSData::dataWithContentsOfURL(&ns_url)?;
-    Some(data.to_vec())
+    let bytes = data.to_vec();
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes)
+    }
 }
 
 fn http_get_json(url_str: &str) -> Option<Value> {
@@ -168,17 +232,29 @@ fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 fn extract_primary_artist(artist: &str) -> String {
-    let mut cut = artist.len();
-    for sep in [" feat. ", " ft. ", " featuring ", " with ", " x ", ",", "&"] {
-        if let Some(idx) = find_ignore_ascii_case(artist, sep) {
+    let trimmed = artist.trim();
+    let mut cut = trimmed.len();
+
+    for sep in [" feat. ", " ft. ", " featuring ", " with ", " x ", " & "] {
+        if let Some(idx) = find_ignore_ascii_case(trimmed, sep) {
             if idx < cut {
                 cut = idx;
             }
         }
     }
-    let res = artist[..cut].trim();
+
+    // Split on comma unless it introduces ", The " (e.g. "Tyler, The Creator")
+    if let Some(comma_idx) = trimmed.find(',') {
+        let after = trimmed[comma_idx + 1..].trim_start();
+        let is_the_suffix = after.len() >= 4 && after.as_bytes()[..4].eq_ignore_ascii_case(b"the ");
+        if !is_the_suffix && comma_idx < cut {
+            cut = comma_idx;
+        }
+    }
+
+    let res = trimmed[..cut].trim();
     if res.is_empty() {
-        artist.trim().to_string()
+        trimmed.to_string()
     } else {
         res.to_string()
     }
@@ -204,6 +280,10 @@ fn strip_edition_suffix(input: &str) -> String {
         "ost",
         "single",
         "ep",
+        "feat",
+        "ft.",
+        "featuring",
+        "live",
     ];
 
     let mut cur = input.trim().to_string();
@@ -259,6 +339,16 @@ fn token_overlap_ratio(a: &str, b: &str) -> f64 {
     matches as f64 / ta.len().max(tb.len()) as f64
 }
 
+fn upgrade_itunes_artwork_url(url: &str) -> String {
+    if url.contains("100x100bb") {
+        url.replace("100x100bb", "600x600bb")
+    } else if url.contains("100x100") {
+        url.replace("100x100", "600x600")
+    } else {
+        url.to_string()
+    }
+}
+
 fn score_itunes_result(
     item: &Value,
     norm_artist: &str,
@@ -266,6 +356,7 @@ fn score_itunes_result(
     norm_album: &str,
     norm_core_album: &str,
     norm_title: &str,
+    norm_core_title: &str,
 ) -> Option<(i32, String)> {
     let cand_artist_raw = item.get("artistName")?.as_str()?;
     let art_100 = item.get("artworkUrl100")?.as_str()?;
@@ -283,8 +374,14 @@ fn score_itunes_result(
     let cand_album = normalize_text(cand_album_raw);
     let cand_core_album = normalize_text(&strip_edition_suffix(cand_album_raw));
     let cand_track = normalize_text(cand_track_raw);
+    let cand_core_track = normalize_text(&strip_edition_suffix(cand_track_raw));
 
-    // Mandatory artist match gate so unrelated catalog hits are never accepted
+    let exact_album_and_title = !norm_core_album.is_empty()
+        && !norm_core_title.is_empty()
+        && cand_core_album == norm_core_album
+        && cand_core_track == norm_core_title;
+
+    // Artist match gate (relaxed only when both album and track title match exactly, e.g. compilations)
     let mut score = if !norm_artist.is_empty()
         && (cand_artist == norm_artist || cand_primary == norm_artist)
     {
@@ -299,6 +396,8 @@ fn score_itunes_result(
         65
     } else if token_overlap_ratio(norm_primary, &cand_artist) >= 0.6 {
         45
+    } else if exact_album_and_title {
+        35
     } else {
         return None;
     };
@@ -323,16 +422,19 @@ fn score_itunes_result(
     if !norm_title.is_empty() {
         if cand_track == norm_title {
             score += 50;
-        } else if norm_title.len() >= 4
-            && (cand_track.contains(norm_title) || norm_title.contains(&cand_track))
+        } else if !norm_core_title.is_empty() && cand_core_track == norm_core_title {
+            score += 45;
+        } else if norm_core_title.len() >= 4
+            && (cand_core_track.contains(norm_core_title)
+                || norm_core_title.contains(&cand_core_track))
         {
             score += 30;
-        } else if token_overlap_ratio(norm_title, &cand_track) >= 0.6 {
+        } else if token_overlap_ratio(norm_core_title, &cand_core_track) >= 0.6 {
             score += 20;
         }
     }
 
-    Some((score, art_100.replace("100x100bb", "600x600bb")))
+    Some((score, upgrade_itunes_artwork_url(art_100)))
 }
 
 fn search_itunes_best(
@@ -343,9 +445,10 @@ fn search_itunes_best(
     norm_album: &str,
     norm_core_album: &str,
     norm_title: &str,
+    norm_core_title: &str,
 ) -> Option<(i32, String)> {
     let url = format!(
-        "https://itunes.apple.com/search?term={}&entity={}&limit=10",
+        "https://itunes.apple.com/search?term={}&media=music&entity={}&limit=15",
         percent_encode(query),
         entity
     );
@@ -362,6 +465,7 @@ fn search_itunes_best(
                 norm_album,
                 norm_core_album,
                 norm_title,
+                norm_core_title,
             )
         })
         .max_by_key(|(score, _)| *score)
@@ -379,17 +483,19 @@ fn update_best(best: &mut Option<(i32, String)>, cand: Option<(i32, String)>) ->
 fn fetch_itunes_album_art(artist: &str, album: &str, title: &str) -> Option<String> {
     let primary_artist = extract_primary_artist(artist);
     let core_album = strip_edition_suffix(album);
+    let core_title = strip_edition_suffix(title);
 
     let norm_artist = normalize_text(artist);
     let norm_primary = normalize_text(&primary_artist);
     let norm_album = normalize_text(album);
     let norm_core_album = normalize_text(&core_album);
     let norm_title = normalize_text(title);
+    let norm_core_title = normalize_text(&core_title);
 
     let mut best: Option<(i32, String)> = None;
 
     if !album.trim().is_empty() {
-        let q1 = format!("{} {}", artist.trim(), album.trim());
+        let q1 = format!("{} {}", primary_artist, album.trim());
         if update_best(
             &mut best,
             search_itunes_best(
@@ -400,6 +506,7 @@ fn fetch_itunes_album_art(artist: &str, album: &str, title: &str) -> Option<Stri
                 &norm_album,
                 &norm_core_album,
                 &norm_title,
+                &norm_core_title,
             ),
         ) {
             return best.map(|(_, u)| u);
@@ -417,6 +524,7 @@ fn fetch_itunes_album_art(artist: &str, album: &str, title: &str) -> Option<Stri
                     &norm_album,
                     &norm_core_album,
                     &norm_title,
+                    &norm_core_title,
                 ),
             ) {
                 return best.map(|(_, u)| u);
@@ -424,8 +532,8 @@ fn fetch_itunes_album_art(artist: &str, album: &str, title: &str) -> Option<Stri
         }
     }
 
-    if !title.trim().is_empty() {
-        let q3 = format!("{} {}", primary_artist, title.trim());
+    if !core_title.is_empty() {
+        let q3 = format!("{} {}", primary_artist, core_title);
         if update_best(
             &mut best,
             search_itunes_best(
@@ -436,6 +544,7 @@ fn fetch_itunes_album_art(artist: &str, album: &str, title: &str) -> Option<Stri
                 &norm_album,
                 &norm_core_album,
                 &norm_title,
+                &norm_core_title,
             ),
         ) {
             return best.map(|(_, u)| u);
@@ -454,6 +563,7 @@ fn fetch_itunes_album_art(artist: &str, album: &str, title: &str) -> Option<Stri
                 &norm_album,
                 &norm_core_album,
                 &norm_title,
+                &norm_core_title,
             ),
         );
     }
@@ -464,9 +574,12 @@ fn fetch_itunes_album_art(artist: &str, album: &str, title: &str) -> Option<Stri
 fn fetch_deezer_artist_art(artist: &str) -> Option<String> {
     let primary_artist = extract_primary_artist(artist);
     let norm_primary = normalize_text(&primary_artist);
+    if norm_primary.is_empty() {
+        return None;
+    }
 
     let url = format!(
-        "https://api.deezer.com/search/artist?q={}&limit=5",
+        "https://api.deezer.com/search/artist?q={}&limit=8",
         percent_encode(&primary_artist)
     );
     let json = http_get_json(&url)?;
@@ -480,10 +593,21 @@ fn fetch_deezer_artist_art(artist: &str) -> Option<String> {
                 .map(|n| normalize_text(n) == norm_primary)
                 .unwrap_or(false)
         })
-        .or_else(|| results.first())?;
+        .or_else(|| {
+            results.iter().find(|item| {
+                item.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| {
+                        let cand = normalize_text(n);
+                        cand.len() >= 3 && token_overlap_ratio(&norm_primary, &cand) >= 0.8
+                    })
+                    .unwrap_or(false)
+            })
+        })?;
 
     best.get("picture_medium")
         .or_else(|| best.get("picture_big"))
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && !s.contains("/artist//") && !s.contains("/artist/0/"))
         .map(|s| s.to_string())
 }
