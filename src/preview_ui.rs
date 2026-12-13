@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -6,6 +7,7 @@ use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, M
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightRegular,
     NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSView,
+    NSWindingRule,
 };
 use objc2_foundation::{
     ns_string, NSAttributedString, NSBundle, NSData, NSDictionary, NSPoint, NSRect, NSSize,
@@ -40,6 +42,11 @@ define_class!(
             true
         }
 
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            false
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
@@ -47,28 +54,11 @@ define_class!(
             let app_version = &self.ivars().app_version;
             let ctx = NSGraphicsContext::currentContext();
 
-            // Inset card inside the popover so the native popover border + top triangle frame it
+            // Content layout bounds matching the native popover margins (no opaque inner card)
             let pad = 8.0;
-            let card = NSRect::new(
-                NSPoint::new(pad, pad),
-                NSSize::new(bounds.size.width - pad * 2.0, bounds.size.height - pad * 2.0),
-            );
-            let cx = card.origin.x;
-            let cy = card.origin.y;
-            let cw = card.size.width;
-            let radius = if state.show_preview { 12.0 } else { 10.0 };
-
-            // Discord Dark surface (#2B2D31) + subtle border (#35373C)
-            let card_bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.169, 0.176, 0.192, 1.0);
-            card_bg.setFill();
-            let card_path =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(card, radius, radius);
-            card_path.fill();
-
-            let border_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.208, 0.216, 0.235, 1.0);
-            border_color.setStroke();
-            card_path.setLineWidth(1.0);
-            card_path.stroke();
+            let cx = pad;
+            let cy = pad;
+            let cw = bounds.size.width - pad * 2.0;
 
             // Discord IPC status dot (#23A55A online / #F23F43 disconnected) — always visible
             let status_color = if state.discord_connected {
@@ -143,7 +133,12 @@ define_class!(
                 return;
             };
 
-            // Large Album Cover (88x88 rounded square)
+            let badge_outer =
+                NSRect::new(NSPoint::new(cx + 80.0, cy + 104.0), NSSize::new(30.0, 30.0));
+            let badge_inner =
+                NSRect::new(NSPoint::new(cx + 82.5, cy + 106.5), NSSize::new(25.0, 25.0));
+
+            // Large Album Cover (88x88 rounded square with transparent cutout ring for artist badge)
             let art_rect =
                 NSRect::new(NSPoint::new(cx + 16.0, cy + 40.0), NSSize::new(88.0, 88.0));
             if let Some(ref c) = ctx {
@@ -151,25 +146,21 @@ define_class!(
             }
             let art_clip =
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(art_rect, 8.0, 8.0);
+            art_clip.appendBezierPathWithOvalInRect(badge_outer);
+            art_clip.setWindingRule(NSWindingRule::EvenOdd);
             art_clip.addClip();
             if let Some(img) = &state.album_image {
                 img.drawInRect(art_rect);
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.208, 0.216, 0.235, 1.0).setFill();
-                art_clip.fill();
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.08).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(art_rect, 8.0, 8.0)
+                    .fill();
             }
             if let Some(ref c) = ctx {
                 c.restoreGraphicsState();
             }
 
             // Circular Artist Badge Overlay (bottom-right of album cover)
-            let badge_outer =
-                NSRect::new(NSPoint::new(cx + 80.0, cy + 104.0), NSSize::new(30.0, 30.0));
-            card_bg.setFill();
-            NSBezierPath::bezierPathWithOvalInRect(badge_outer).fill();
-
-            let badge_inner =
-                NSRect::new(NSPoint::new(cx + 82.5, cy + 106.5), NSSize::new(25.0, 25.0));
             if let Some(ref c) = ctx {
                 c.saveGraphicsState();
             }
@@ -197,8 +188,17 @@ define_class!(
             draw_text(&track.artist, text_x, cy + 63.0, text_w, &sub_font, &muted);
             draw_text(&track.album, text_x, cy + 82.0, text_w, &sub_font, &muted);
 
-            // Elapsed & Total Time + Progress Bar (#4E5058 rail, #F2F3F5 fill)
-            let elapsed_secs = track.expected_position_secs();
+            // Elapsed & Total Time + Progress Bar (translucent rail, #F2F3F5 fill)
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+
+            let elapsed_secs = if track.is_playing {
+                (now_ms.saturating_sub(track.start_ms) as f64 / 1000.0).min(track.duration_secs)
+            } else {
+                track.position_secs.min(track.duration_secs)
+            };
 
             let elapsed_str = format_mm_ss(elapsed_secs);
             let total_str = format_mm_ss(track.duration_secs);
@@ -220,7 +220,7 @@ define_class!(
             let bar_y = cy + 114.0;
 
             let rail_rect = NSRect::new(NSPoint::new(bar_x, bar_y), NSSize::new(bar_w, 4.0));
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.306, 0.314, 0.345, 1.0).setFill();
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16).setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rail_rect, 2.0, 2.0).fill();
 
             let ratio = if track.duration_secs > 0.0 {
